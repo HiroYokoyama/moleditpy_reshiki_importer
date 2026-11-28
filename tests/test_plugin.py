@@ -198,6 +198,16 @@ def test_atoms_charges_and_radicals(plugin):
     assert not notes
 
 
+def test_radical_electrons_above_two_are_noted(plugin):
+    atoms, _, notes = plugin.parse_rsk(
+        drawing([atom(1, "C", radical_electrons=3)])
+    )
+    assert atoms[0]["radical"] == 3
+    assert notes == {
+        "atoms with more than 2 radical electrons imported unchanged": 1
+    }
+
+
 @pytest.mark.parametrize(
     "display, stereo",
     [
@@ -289,7 +299,9 @@ def test_3d_models_are_reported(plugin):
     assert notes == {"3D models skipped": 1}
 
 
-@pytest.mark.parametrize("version", [30, 31, 32, 33])
+@pytest.mark.parametrize(
+    "version", [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41]
+)
 def test_current_formats_load_without_a_version_note(plugin, version):
     _, _, notes = plugin.parse_rsk(drawing([atom(1)], version=version))
     assert not notes

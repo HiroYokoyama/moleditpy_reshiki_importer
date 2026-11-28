@@ -16,21 +16,21 @@ import sys
 from collections import Counter
 
 PLUGIN_NAME = "ReShiki Importer"
-PLUGIN_VERSION = "0.4.0"
+PLUGIN_VERSION = "0.5.0"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Open ReShiki drawings (.rsk) in the 2D editor, or paste them from ReShiki "
     "with Ctrl+Alt+V, with their atoms, bonds, charges, radicals and wedge/hash stereo."
 )
 PLUGIN_CATEGORY = "Import"
-PLUGIN_TAGS = ["Import"]
+PLUGIN_TAGS = ["File"]
 PLUGIN_DEPENDENCIES = []
 PLUGIN_OPTIONAL_DEPENDENCIES = []
 PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
 
 EXTENSION = ".rsk"
 # The newest ReShiki document version this importer was written against.
-KNOWN_VERSION = 33
+KNOWN_VERSION = 41
 # MoleditPy's standard 2D bond length, in scene units.
 BOND_LENGTH = 75.0
 # ReShiki's default bond length, used when a drawing has no bonds to measure.
@@ -125,6 +125,8 @@ def parse_rsk(document):
                 "explicit_h": int(raw.get("explicit_h", 0) or 0),
             }
         )
+        if atoms[-1]["radical"] >= 3:
+            notes["atoms with more than 2 radical electrons imported unchanged"] += 1
         kept.add(atom_id)
 
     bonds = []
