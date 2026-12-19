@@ -244,6 +244,16 @@ def test_unusual_orders_are_approximated_and_reported(plugin):
     assert notes["unknown bond orders imported as single"] == 1
 
 
+def test_solid_dative_bond_imports_as_plain_single(plugin):
+    _, parsed, notes = plugin.parse_rsk(
+        drawing(
+            [atom(1, "P"), atom(2, "Lu", x=42)], [bond(1, 2, 5, "solid")], version=62
+        )
+    )
+    assert [(b["order"], b["stereo"]) for b in parsed] == [(1, 0)]
+    assert notes == {"dative bonds imported as single": 1}
+
+
 def test_centroids_and_their_bonds_are_skipped(plugin):
     atoms, bonds, notes = plugin.parse_rsk(
         drawing(
@@ -295,7 +305,7 @@ def test_3d_models_are_reported(plugin):
     assert notes == {"3D models skipped": 1}
 
 
-@pytest.mark.parametrize("version", [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41])
+@pytest.mark.parametrize("version", list(range(30, 63)))
 def test_current_formats_load_without_a_version_note(plugin, version):
     _, _, notes = plugin.parse_rsk(drawing([atom(1)], version=version))
     assert not notes
