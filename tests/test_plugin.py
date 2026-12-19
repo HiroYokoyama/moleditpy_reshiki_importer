@@ -199,13 +199,9 @@ def test_atoms_charges_and_radicals(plugin):
 
 
 def test_radical_electrons_above_two_are_noted(plugin):
-    atoms, _, notes = plugin.parse_rsk(
-        drawing([atom(1, "C", radical_electrons=3)])
-    )
+    atoms, _, notes = plugin.parse_rsk(drawing([atom(1, "C", radical_electrons=3)]))
     assert atoms[0]["radical"] == 3
-    assert notes == {
-        "atoms with more than 2 radical electrons imported unchanged": 1
-    }
+    assert notes == {"atoms with more than 2 radical electrons imported unchanged": 1}
 
 
 @pytest.mark.parametrize(
@@ -299,9 +295,7 @@ def test_3d_models_are_reported(plugin):
     assert notes == {"3D models skipped": 1}
 
 
-@pytest.mark.parametrize(
-    "version", [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41]
-)
+@pytest.mark.parametrize("version", [30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41])
 def test_current_formats_load_without_a_version_note(plugin, version):
     _, _, notes = plugin.parse_rsk(drawing([atom(1)], version=version))
     assert not notes
@@ -383,6 +377,45 @@ def test_kekulize_pyrrole_nh(plugin):
     plugin.kekulize(atoms, bonds, notes)
     assert sorted(b["order"] for b in bonds) == [1, 1, 1, 2, 2]
     assert not notes
+
+
+def cyclopentadienyl(first_id=1, x0=0.0):
+    atoms = [
+        atom(
+            first_id + i,
+            x=x0 + 42 * math.cos(math.radians(72 * i)),
+            y=42 * math.sin(math.radians(72 * i)),
+            explicit_h=1,
+            no_implicit=True,
+        )
+        for i in range(5)
+    ]
+    bonds = [bond(first_id + i, first_id + (i + 1) % 5, 4) for i in range(5)]
+    return atoms, bonds
+
+
+def test_neutral_cyclopentadienyl_gets_one_radical(plugin):
+    pytest.importorskip("rdkit")
+    cp_atoms, cp_bonds = cyclopentadienyl()
+    atoms, bonds, notes = plugin.parse_rsk(drawing(cp_atoms, cp_bonds))
+    plugin.kekulize(atoms, bonds, notes)
+    assert sorted(b["order"] for b in bonds) == [1, 1, 1, 2, 2]
+    assert sum(a["radical"] for a in atoms) == 1
+    assert notes == {"odd-electron aromatic rings given a radical": 1}
+
+
+def test_one_bad_ring_system_leaves_the_others_aromatic(plugin):
+    pytest.importorskip("rdkit")
+    ring = benzene()
+    # An aromatic bond between two charged nitrogens cannot be kekulized at all.
+    bad = [atom(11, "N", x=500, charge=1), atom(12, "N", x=542, charge=1)]
+    atoms, bonds, notes = plugin.parse_rsk(
+        drawing(ring["atoms"] + bad, ring["bonds"] + [bond(11, 12, 4)])
+    )
+    plugin.kekulize(atoms, bonds, notes)
+    assert sorted(b["order"] for b in bonds[:6]) == [1, 1, 1, 2, 2, 2]
+    assert bonds[6]["order"] == 1
+    assert notes == {"aromatic bonds that could not be kekulized imported as single": 1}
 
 
 def test_unkekulizable_rings_fall_back_to_single(plugin, monkeypatch):
