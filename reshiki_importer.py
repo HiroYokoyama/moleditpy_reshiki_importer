@@ -16,7 +16,7 @@ import sys
 from collections import Counter
 
 PLUGIN_NAME = "ReShiki Importer"
-PLUGIN_VERSION = "0.5.0"
+PLUGIN_VERSION = "0.5.1"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Open ReShiki drawings (.rsk) in the 2D editor, or paste them from ReShiki "
@@ -30,7 +30,7 @@ PLUGIN_SUPPORTED_MOLEDITPY_VERSION = ">=5.0.0, <6.0.0"
 
 EXTENSION = ".rsk"
 # The newest ReShiki document version this importer was written against.
-KNOWN_VERSION = 41
+KNOWN_VERSION = 62
 # MoleditPy's standard 2D bond length, in scene units.
 BOND_LENGTH = 75.0
 # ReShiki's default bond length, used when a drawing has no bonds to measure.
@@ -174,55 +174,130 @@ def parse_rsk(document):
     return atoms, bonds, notes
 
 
-def kekulize(atoms, bonds, notes):
-    """Give aromatic bonds single/double orders, in place.
+def aromatic_systems(bonds):
+    """Group the aromatic bonds into connected ring systems."""
+    parent = {}
 
-    Uses RDKit, which MoleditPy ships. When the ring cannot be kekulized the
-    aromatic bonds become single so the drawing still loads.
-    """
+    def find(key):
+        while parent.setdefault(key, key) != key:
+            parent[key] = parent[parent[key]]
+            key = parent[key]
+        return key
+
     aromatic = [bond for bond in bonds if bond["order"] == AROMATIC]
-    if not aromatic:
+    for bond in aromatic:
+        parent[find(bond["a"])] = find(bond["b"])
+    systems = {}
+    for bond in aromatic:
+        systems.setdefault(find(bond["a"]), []).append(bond)
+    return list(systems.values())
+
+
+def kekulize_system(Chem, atoms_by_id, bonds, system, radical_on=None):
+    """Kekulize one aromatic ring system with RDKit; returns {bond index: order}."""
+    members = {bond["a"] for bond in system} | {bond["b"] for bond in system}
+    touching = [bond for bond in bonds if bond["a"] in members or bond["b"] in members]
+    involved = (
+        members | {bond["a"] for bond in touching} | {bond["b"] for bond in touching}
+    )
+    mol = Chem.RWMol()
+    index = {}
+    for key in involved:
+        atom = atoms_by_id[key]
+        rd_atom = Chem.Atom(atom["symbol"])
+        rd_atom.SetFormalCharge(atom["charge"])
+        radical = atom["radical"] + (1 if key == radical_on else 0)
+        rd_atom.SetNumRadicalElectrons(radical)
+        rd_atom.SetNumExplicitHs(atom["explicit_h"])
+        if key in members:
+            rd_atom.SetIsAromatic(True)
+        index[key] = mol.AddAtom(rd_atom)
+    for bond in touching:
+        if bond["order"] == AROMATIC and bond["a"] in members:
+            bond_type = Chem.BondType.AROMATIC
+        else:
+            bond_type = {
+                1: Chem.BondType.SINGLE,
+                2: Chem.BondType.DOUBLE,
+                3: Chem.BondType.TRIPLE,
+            }.get(bond["order"], Chem.BondType.SINGLE)
+        mol.AddBond(index[bond["a"]], index[bond["b"]], bond_type)
+        if bond_type == Chem.BondType.AROMATIC:
+            mol.GetBondBetweenAtoms(index[bond["a"]], index[bond["b"]]).SetIsAromatic(
+                True
+            )
+    mol.UpdatePropertyCache(strict=False)
+    Chem.FastFindRings(mol)
+    Chem.Kekulize(mol, clearAromaticFlags=True)
+    return {
+        id(bond): 2
+        if mol.GetBondBetweenAtoms(index[bond["a"]], index[bond["b"]]).GetBondType()
+        == Chem.BondType.DOUBLE
+        else 1
+        for bond in system
+    }
+
+
+def kekulize(atoms, bonds, notes):
+    """Give aromatic bonds single/double orders, in place, one ring system at a time.
+
+    Uses RDKit, which MoleditPy ships. A ring system with an odd electron count,
+    such as a neutral cyclopentadienyl, gets one radical electron, which is what
+    its electron count implies. A system that still cannot be kekulized has its
+    aromatic bonds made single, so the rest of the drawing keeps its rings.
+    """
+    systems = aromatic_systems(bonds)
+    if not systems:
         return
     try:
         from rdkit import Chem
-
-        mol = Chem.RWMol()
-        index = {}
-        for atom in atoms:
-            rd_atom = Chem.Atom(atom["symbol"])
-            rd_atom.SetFormalCharge(atom["charge"])
-            rd_atom.SetNumRadicalElectrons(atom["radical"])
-            rd_atom.SetNumExplicitHs(atom["explicit_h"])
-            index[atom["id"]] = mol.AddAtom(rd_atom)
-        for bond in bonds:
-            if bond["order"] == AROMATIC:
-                bond_type = Chem.BondType.AROMATIC
-                mol.GetAtomWithIdx(index[bond["a"]]).SetIsAromatic(True)
-                mol.GetAtomWithIdx(index[bond["b"]]).SetIsAromatic(True)
-            else:
-                bond_type = {
-                    1: Chem.BondType.SINGLE,
-                    2: Chem.BondType.DOUBLE,
-                    3: Chem.BondType.TRIPLE,
-                }[bond["order"]]
-            mol.AddBond(index[bond["a"]], index[bond["b"]], bond_type)
-            if bond_type == Chem.BondType.AROMATIC:
-                mol.GetBondBetweenAtoms(
-                    index[bond["a"]], index[bond["b"]]
-                ).SetIsAromatic(True)
-        mol.UpdatePropertyCache(strict=False)
-        Chem.FastFindRings(mol)
-        Chem.Kekulize(mol, clearAromaticFlags=True)
-        for bond in aromatic:
-            rd_bond = mol.GetBondBetweenAtoms(index[bond["a"]], index[bond["b"]])
-            bond["order"] = 2 if rd_bond.GetBondType() == Chem.BondType.DOUBLE else 1
-    except Exception as exc:  # noqa: BLE001 - any RDKit failure falls back to single bonds
-        logging.warning("%s: could not kekulize aromatic bonds: %s", PLUGIN_NAME, exc)
-        for bond in aromatic:
-            bond["order"] = 1
-        notes["aromatic bonds that could not be kekulized imported as single"] += len(
-            aromatic
-        )
+    except ImportError as exc:
+        logging.warning("%s: RDKit unavailable to kekulize: %s", PLUGIN_NAME, exc)
+        Chem = None
+    atoms_by_id = {atom["id"]: atom for atom in atoms}
+    for system in systems:
+        orders = None
+        radical_atom = None
+        if Chem is not None:
+            try:
+                orders = kekulize_system(Chem, atoms_by_id, bonds, system)
+            except Exception as exc:  # noqa: BLE001 - RDKit raises several types
+                logging.info(
+                    "%s: kekulizing a ring system failed: %s", PLUGIN_NAME, exc
+                )
+                members = sorted({b["a"] for b in system} | {b["b"] for b in system})
+                for key in members:
+                    if atoms_by_id[key]["charge"] or atoms_by_id[key]["radical"]:
+                        continue
+                    try:
+                        orders = kekulize_system(
+                            Chem, atoms_by_id, bonds, system, radical_on=key
+                        )
+                    except Exception as retry_exc:  # noqa: BLE001 - try the next atom
+                        logging.info(
+                            "%s: radical on atom %s did not kekulize: %s",
+                            PLUGIN_NAME,
+                            key,
+                            retry_exc,
+                        )
+                        continue
+                    radical_atom = key
+                    break
+        if orders is None:
+            logging.warning(
+                "%s: could not kekulize %d aromatic bonds", PLUGIN_NAME, len(system)
+            )
+            for bond in system:
+                bond["order"] = 1
+            notes["aromatic bonds that could not be kekulized imported as single"] += (
+                len(system)
+            )
+            continue
+        for bond in system:
+            bond["order"] = orders[id(bond)]
+        if radical_atom is not None:
+            atoms_by_id[radical_atom]["radical"] += 1
+            notes["odd-electron aromatic rings given a radical"] += 1
 
 
 def layout(atoms, bonds):
