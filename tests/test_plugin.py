@@ -12,6 +12,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 PLUGIN = ROOT / "reshiki_importer.py"
 RESHIKI = ROOT.parent / "ReShiki"
+HOST_SOURCE = ROOT.parent / "python_molecular_editor" / "moleditpy" / "src"
 
 
 @pytest.fixture
@@ -66,6 +67,10 @@ class FakeScene:
         self.atoms = []
         self.bonds = []
         self.atom_items = {}
+        self.labels = {}
+
+    def set_atom_rs_label(self, atom_item, label):
+        self.labels[atom_item] = label
 
     def create_atom(self, symbol, pos, charge=0, radical=0):
         atom_id = len(self.atoms)
@@ -662,3 +667,234 @@ def test_macos_reader_reads_reshikis_pasteboard_type(plugin, tmp_path):
     assert plugin.macos_pasteboard_data() == payload.read_bytes()
     assert plugin.macos_pasteboard_data("dev.reshiki.not-there") is None
     assert plugin.clipboard_document(None, plugin.macos_pasteboard_data()) == ETHANOL
+
+
+# --- configurations stored on the atoms (Haworth and Fischer drawings) -------
+
+GLUCOSE = {1: "S", 2: "R", 3: "S", 4: "S", 5: "R"}  # alpha-D-glucopyranose
+HAWORTH_WINDINGS = {
+    1: ("cw", [6, 2, 7]),
+    2: ("cw", [1, 3, 8]),
+    3: ("ccw", [2, 4, 9]),
+    4: ("cw", [3, 5, 10]),
+    5: ("ccw", [4, 6, 11]),
+}
+
+
+def haworth_glucose():
+    """alpha-D-glucopyranose as ReShiki's Carbohydrates template stores it."""
+    ring = [(75.6, 0), (37.8, 37.8), (-37.8, 37.8), (-75.6, 0), (-37.8, -37.8)]
+    atoms = [atom(i, "C", x, y) for i, (x, y) in enumerate(ring, start=1)]
+    atoms += [
+        atom(6, "O", 37.8, -37.8),
+        atom(7, "O", 75.6, 42),
+        atom(8, "O", 37.8, 79.8),
+        atom(9, "O", -37.8, -4.2),
+        atom(10, "O", -75.6, 42),
+        atom(11, "C", -37.8, -79.8),
+        atom(12, "O", -1.4, -100.8),
+    ]
+    for key, (winding, neighbors) in HAWORTH_WINDINGS.items():
+        atoms[key - 1]["stereo"] = {"winding": winding, "neighbors": list(neighbors)}
+    bonds = [
+        bond(1, 2, 1, "wedge", projection=True),
+        bond(2, 3, 1, "bold", projection=True),
+        bond(4, 3, 1, "wedge", projection=True),
+    ]
+    bonds += [bond(4, 5), bond(5, 6), bond(6, 1)]
+    bonds += [bond(1, 7), bond(2, 8), bond(3, 9), bond(4, 10), bond(5, 11)]
+    bonds += [bond(11, 12)]
+    return drawing(atoms, bonds)
+
+
+def labels_of(atoms):
+    return {a["id"]: a["rs"] for a in atoms if "rs" in a}
+
+
+def test_haworth_sugar_keeps_its_stereocentres(plugin):
+    """Regression: every stereocentre of a Haworth sugar was lost without a note."""
+    pytest.importorskip("rdkit")
+    atoms, bonds, _, notes = plugin.convert(haworth_glucose())
+    assert labels_of(atoms) == GLUCOSE
+    assert all(b["stereo"] == 0 for b in bonds)
+    assert notes == {plugin.LABELLED_STEREO: 5}
+
+
+def test_haworth_anomers_differ_at_c1_only(plugin):
+    pytest.importorskip("rdkit")
+    document = haworth_glucose()
+    document["atoms"][0]["stereo"]["winding"] = "ccw"
+    atoms, _, _, _ = plugin.convert(document)
+    assert labels_of(atoms) == {**GLUCOSE, 1: "R"}
+
+
+def test_winding_follows_the_listed_neighbour_order(plugin):
+    pytest.importorskip("rdkit")
+    document = haworth_glucose()
+    # Swapping two neighbours and the winding describes the same centre.
+    document["atoms"][0]["stereo"] = {"winding": "ccw", "neighbors": [2, 6, 7]}
+    document["bonds"].reverse()
+    atoms, _, _, _ = plugin.convert(document)
+    assert labels_of(atoms) == GLUCOSE
+
+
+def test_haworth_with_drawn_ring_hydrogens(plugin):
+    pytest.importorskip("rdkit")
+    document = haworth_glucose()
+    for key in GLUCOSE:
+        carbon = document["atoms"][key - 1]
+        carbon["stereo"]["neighbors"].append(100 + key)
+        x, y = carbon["position"]["x"], carbon["position"]["y"]
+        document["atoms"].append(atom(100 + key, "H", x + 5, y - 30))
+        document["bonds"].append(bond(key, 100 + key))
+    atoms, _, _, _ = plugin.convert(document)
+    assert labels_of(atoms) == GLUCOSE
+
+
+def test_fischer_projection_keeps_its_stereocentre(plugin):
+    pytest.importorskip("rdkit")
+    # D-glyceraldehyde: CHO up, OH right, CH2OH down, H left; it is R.
+    document = drawing(
+        [
+            atom(1, stereo={"winding": "ccw", "neighbors": [2, 3, 4, 5]}),
+            atom(2, y=-42),
+            atom(3, "O", 42),
+            atom(4, y=42),
+            atom(5, "H", -42),
+            atom(6, "O", 36, -63),
+            atom(7, "O", 36, 63),
+        ],
+        [bond(1, key, projection=True) for key in (2, 3, 4, 5)]
+        + [bond(2, 6, 2), bond(4, 7)],
+    )
+    atoms, _, _, _ = plugin.convert(document)
+    assert labels_of(atoms) == {1: "R"}
+
+
+def test_wedged_centres_get_no_label(plugin):
+    pytest.importorskip("rdkit")
+    document = drawing(
+        [
+            atom(1, stereo={"winding": "cw", "neighbors": [2, 3, 4]}),
+            atom(2, "F", 42),
+            atom(3, "Cl", -21, 36),
+            atom(4, "Br", -21, -36),
+        ],
+        [bond(1, 2, 1, "wedge"), bond(1, 3), bond(1, 4)],
+    )
+    atoms, bonds, _, notes = plugin.convert(document)
+    assert labels_of(atoms) == {}
+    assert bonds[0]["stereo"] == 1
+    assert not notes
+
+
+def test_centre_with_a_skipped_neighbour_is_reported(plugin):
+    pytest.importorskip("rdkit")
+    document = haworth_glucose()
+    document["atoms"][8]["element"] = "*"  # O3 becomes a placeholder
+    atoms, _, _, notes = plugin.convert(document)
+    assert 3 not in labels_of(atoms)
+    assert notes[plugin.UNREAD_STEREO] == 1
+
+
+def test_labels_that_depend_on_each_other_are_not_guessed(plugin):
+    """In an inositol every letter depends on the other centres."""
+    pytest.importorskip("rdkit")
+    document = haworth_glucose()
+    document["atoms"][5] = atom(
+        6, "C", 37.8, -37.8, stereo={"winding": "cw", "neighbors": [5, 1, 12]}
+    )
+    document["atoms"][10]["element"] = "O"
+    document["atoms"][11]["position"] = {"x": 37.8, "y": -79.8}
+    document["bonds"][-1] = bond(6, 12)
+    atoms, _, _, notes = plugin.convert(document)
+    assert labels_of(atoms) == {}
+    assert notes == {plugin.UNREAD_STEREO: 6}
+
+
+def test_perspective_drawing_without_a_configuration_is_reported(plugin):
+    pytest.importorskip("rdkit")
+    document = haworth_glucose()
+    for raw in document["atoms"]:
+        raw["stereo"] = None
+    atoms, _, _, notes = plugin.convert(document)
+    assert labels_of(atoms) == {}
+    assert notes == {plugin.UNDEFINED_STEREO: 5}
+
+
+def test_stereocentres_are_reported_without_rdkit(plugin, monkeypatch):
+    monkeypatch.setitem(sys.modules, "rdkit", None)
+    atoms, _, _, notes = plugin.convert(haworth_glucose())
+    assert labels_of(atoms) == {}
+    assert notes == {plugin.UNREAD_STEREO: 5}
+
+
+@pytest.mark.parametrize(
+    "stereo", [None, "cw", {"winding": "up"}, {"winding": "cw", "neighbors": None}]
+)
+def test_unusable_stereo_fields_are_ignored(plugin, stereo):
+    atoms, _, _ = plugin.parse_rsk(drawing([atom(1, stereo=stereo)]))
+    assert atoms[0]["winding"] is None
+
+
+def test_labels_reach_the_editor(plugin, qt_stub, tmp_path):
+    pytest.importorskip("rdkit")
+    path = tmp_path / "glucose.rsk"
+    path.write_text(json.dumps(haworth_glucose()), encoding="utf-8")
+    context = FakeContext()
+    plugin.initialize(context)
+    context.openers[".rsk"](str(path))
+    assert context.scene.labels == {key - 1: rs for key, rs in GLUCOSE.items()}
+    assert "5 stereocentres" in context.messages[-1]
+
+
+def test_unread_stereocentres_get_a_warning(plugin, qt_stub, monkeypatch):
+    warnings = []
+    monkeypatch.setattr(plugin, "_warn", warnings.append)
+    monkeypatch.setitem(sys.modules, "rdkit", None)
+    qt_stub.mime = FakeMime(
+        {"dev.reshiki.drawing": json.dumps(haworth_glucose()).encode()}
+    )
+    context = FakeContext()
+    plugin.initialize(context)
+    plugin.paste_from_clipboard()
+    assert len(context.scene.atoms) == 12
+    assert "5 stereocentre" in warnings[0]
+
+
+HAWORTH_FIXTURE = RESHIKI / "tests" / "fixtures" / "haworth-original-documents.json"
+HAWORTH_IDENTITIES = RESHIKI / "assets" / "haworth-sugars.json"
+
+
+@pytest.mark.skipif(
+    not (
+        HAWORTH_FIXTURE.is_file()
+        and HAWORTH_IDENTITIES.is_file()
+        and HOST_SOURCE.is_dir()
+    ),
+    reason="needs ReShiki and python_molecular_editor beside this repository",
+)
+def test_reshiki_sugar_templates_become_the_right_sugars(plugin, monkeypatch):
+    """ReShiki's own sugars, read by the host, against their PubChem identities."""
+    Chem = pytest.importorskip("rdkit.Chem")
+    monkeypatch.syspath_prepend(str(HOST_SOURCE))
+    MolecularData = pytest.importorskip("moleditpy.core.molecular_data").MolecularData
+    identities = {
+        Chem.CanonSmiles(row["smiles"]): row["name"]
+        for row in json.loads(HAWORTH_IDENTITIES.read_text(encoding="utf-8"))
+    }
+    documents = json.loads(HAWORTH_FIXTURE.read_text(encoding="utf-8"))
+    names = set()
+    for document in documents:
+        atoms, bonds, positions, _ = plugin.convert(document)
+        data = MolecularData()
+        ids = {}
+        for a in atoms:
+            ids[a["id"]] = data.add_atom(a["symbol"], positions[a["id"]], a["charge"])
+            if "rs" in a:
+                data.atoms[ids[a["id"]]]["rs"] = a["rs"]
+        for b in bonds:
+            data.add_bond(ids[b["a"]], ids[b["b"]], b["order"], b["stereo"])
+        block = Chem.MolToMolBlock(data.to_rdkit_mol(use_2d_stereo=False))
+        names.add(identities[Chem.MolToSmiles(Chem.MolFromMolBlock(block))])
+    assert len(names) == len(documents)

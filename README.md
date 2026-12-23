@@ -39,6 +39,7 @@ and its text copy where no native clipboard is available. On macOS the shortcut 
 | Aromatic bonds (including circle rings) | Kekulé structure, assigned with RDKit |
 | Wedge, hollow wedge, bold single bond | Wedge |
 | Hash, hashed single bond | Dash |
+| Haworth and Fischer drawings (sugars) | Same outline, with R/S labels on the stereocentres (reported) |
 | Abbreviations (Ph, OMe, …) | Their full structures |
 | Dative, partial bonds | Single bond (reported) |
 | Quadruple bonds | Triple bond (reported) |
@@ -50,6 +51,9 @@ labels, centroid atoms of π-complexes and their bonds, hydrogen-interaction bon
 generic-structure sites (atom lists, link-node ranges, repeat units) and 3D models.
 Bonds ReShiki inferred from crystal distances are imported, with a note that their
 chemistry was never validated.
+A stereocentre whose configuration cannot be read, or one in a perspective drawing for
+which ReShiki stores none, is counted in the status bar; the first case also opens a
+warning.
 The editor holds molecules, not figures.
 
 ## Install

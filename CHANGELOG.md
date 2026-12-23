@@ -3,6 +3,18 @@
 Compiled from the git history and GitHub releases. Dates are those of the
 GitHub releases.
 
+## 0.5.2 — 2026-12-23
+
+- **Wrong results**: sugars drawn as Haworth projections, and Fischer
+  projections, lost every stereocentre without a note, so the 3D conversion
+  built an arbitrary diastereomer (0.1.0–0.5.1; re-import sugars from
+  ReShiki's Carbohydrates, Nucleosides and Fischer templates and redo their
+  3D structures and calculations). Their stereocentres now arrive as R/S
+  labels. Drawings with ordinary wedges and hashes were not affected.
+- A stereocentre whose configuration cannot be read opens a warning, and a
+  perspective drawing without a stored configuration is reported in the
+  status bar.
+
 ## 0.5.1 — 2026-12-19
 
 - **Wrong results**: one aromatic ring system that RDKit could not kekulize
