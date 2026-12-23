@@ -16,7 +16,7 @@ import sys
 from collections import Counter
 
 PLUGIN_NAME = "ReShiki Importer"
-PLUGIN_VERSION = "0.5.1"
+PLUGIN_VERSION = "0.5.2"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Open ReShiki drawings (.rsk) in the 2D editor, or paste them from ReShiki "
@@ -63,6 +63,12 @@ _APPROXIMATED = {
     7: (1, "partial bonds imported as single"),
 }
 
+LABELLED_STEREO = "stereocentres without a wedge imported as R/S labels"
+UNREAD_STEREO = "stereocentres NOT read"
+UNDEFINED_STEREO = (
+    "stereocentres in a perspective drawing have no configuration in ReShiki"
+)
+
 _context = None
 
 
@@ -74,8 +80,9 @@ def parse_rsk(document):
     """Turn a decoded .rsk document into atoms and bonds for the editor.
 
     Returns ``(atoms, bonds, notes)``. Atoms carry ``id, symbol, x, y, charge,
-    radical, explicit_h``; bonds carry ``a, b, order, stereo`` where ``order``
-    may still be ``AROMATIC``. ``notes`` counts what was skipped or changed.
+    radical, explicit_h, winding``; bonds carry ``a, b, order, stereo,
+    projection`` where ``order`` may still be ``AROMATIC``. ``notes`` counts what
+    was skipped or changed.
     """
     if not isinstance(document, dict) or not isinstance(document.get("atoms"), list):
         raise RskError("This is not a ReShiki drawing: it has no atom list.")
@@ -123,6 +130,7 @@ def parse_rsk(document):
                 "charge": int(raw.get("charge", 0) or 0),
                 "radical": int(raw.get("radical_electrons", 0) or 0),
                 "explicit_h": int(raw.get("explicit_h", 0) or 0),
+                "winding": read_winding(raw.get("stereo")),
             }
         )
         if atoms[-1]["radical"] >= 3:
@@ -159,7 +167,15 @@ def parse_rsk(document):
                 stereo = WEDGE
             elif display in _DASH_DISPLAYS:
                 stereo = DASH
-        bonds.append({"a": a, "b": b, "order": order, "stereo": stereo})
+        bonds.append(
+            {
+                "a": a,
+                "b": b,
+                "order": order,
+                "stereo": stereo,
+                "projection": bool(raw.get("projection")),
+            }
+        )
 
     for key, label in (
         ("arrows", "arrows"),
@@ -172,6 +188,20 @@ def parse_rsk(document):
         if count:
             notes[f"{label} skipped"] += count
     return atoms, bonds, notes
+
+
+def read_winding(stereo):
+    """An atom's stored configuration as ``(clockwise, neighbour ids)``, or None.
+
+    ReShiki keeps the configuration of Haworth and Fischer drawings here only;
+    their bonds show the perspective and say nothing about stereo.
+    """
+    if not isinstance(stereo, dict) or stereo.get("winding") not in ("cw", "ccw"):
+        return None
+    neighbors = stereo.get("neighbors")
+    if not isinstance(neighbors, list):
+        return None
+    return stereo["winding"] == "cw", tuple(neighbors)
 
 
 def aromatic_systems(bonds):
@@ -300,6 +330,133 @@ def kekulize(atoms, bonds, notes):
             notes["odd-electron aromatic rings given a radical"] += 1
 
 
+def _odd_permutation(current, given):
+    """True when an odd number of swaps turns ``given`` into ``current``."""
+    ranks = [given.index(key) for key in current]
+    return bool(sum(a > b for i, a in enumerate(ranks) for b in ranks[i + 1 :]) % 2)
+
+
+def _cip_codes(Chem, mol, tags):
+    """``{atom index: CIP code or None}`` for the real stereocentres in ``tags``."""
+    from rdkit.Chem import rdCIPLabeler
+
+    probe = Chem.Mol(mol)
+    for i, tag in tags.items():
+        probe.GetAtomWithIdx(i).SetChiralTag(tag)
+    Chem.AssignStereochemistry(probe, cleanIt=True, force=True)
+    centres = [
+        atom
+        for atom in map(probe.GetAtomWithIdx, tags)
+        if atom.GetChiralTag() != Chem.ChiralType.CHI_UNSPECIFIED
+    ]
+    for atom in centres:
+        atom.ClearProp("_CIPCode")
+    rdCIPLabeler.AssignCIPLabels(probe)
+    return {
+        atom.GetIdx(): atom.GetProp("_CIPCode") if atom.HasProp("_CIPCode") else None
+        for atom in centres
+    }
+
+
+def label_configurations(Chem, atoms, bonds, wedged, notes):
+    """Set ``rs`` on the atoms whose configuration no wedge shows.
+
+    ReShiki counts the winding over the listed neighbours as RDKit does over an
+    atom's bonds, so the tag only needs the parity between the two orders.
+    """
+    mol = Chem.RWMol()
+    index = {}
+    for atom in atoms:
+        rd_atom = Chem.Atom(atom["symbol"])
+        rd_atom.SetFormalCharge(atom["charge"])
+        rd_atom.SetNumRadicalElectrons(atom["radical"])
+        index[atom["id"]] = mol.AddAtom(rd_atom)
+    types = {2: Chem.BondType.DOUBLE, 3: Chem.BondType.TRIPLE}
+    for bond in bonds:
+        order = types.get(bond["order"], Chem.BondType.SINGLE)
+        mol.AddBond(index[bond["a"]], index[bond["b"]], order)
+    # One odd valence elsewhere in the drawing must not cost the stereocentres.
+    Chem.SanitizeMol(mol, catchErrors=True)
+    mol.UpdatePropertyCache(strict=False)
+    Chem.FastFindRings(mol)
+
+    ids = {i: key for key, i in index.items()}
+    tags = {}
+    unread = 0
+    for atom in atoms:
+        if atom["winding"] is None:
+            continue
+        clockwise, given = atom["winding"]
+        i = index[atom["id"]]
+        current = [
+            ids[bond.GetOtherAtomIdx(i)] for bond in mol.GetAtomWithIdx(i).GetBonds()
+        ]
+        if len(given) != len(current) or set(given) != set(current):
+            # A neighbour was skipped, so the order means nothing any more.
+            unread += atom["id"] not in wedged
+            continue
+        tags[i] = (
+            Chem.ChiralType.CHI_TETRAHEDRAL_CW
+            if clockwise != _odd_permutation(current, given)
+            else Chem.ChiralType.CHI_TETRAHEDRAL_CCW
+        )
+
+    shown = {i: tag for i, tag in tags.items() if ids[i] in wedged}
+    # An atom missing from the codes is no stereocentre, so nothing is lost.
+    codes = _cip_codes(Chem, mol, tags) if len(shown) < len(tags) else {}
+    for atom in atoms:
+        i = index[atom["id"]]
+        if i not in codes or i in shown:
+            continue
+        # MoleditPy reads each label with only the wedged centres known. Where
+        # the letter depends on another labelled centre it could be read wrong.
+        alone = _cip_codes(Chem, mol, {**shown, i: tags[i]}).get(i)
+        if codes[i] in ("R", "S") and alone == codes[i]:
+            atom["rs"] = codes[i]
+            notes[LABELLED_STEREO] += 1
+        else:
+            unread += 1
+    if unread:
+        notes[UNREAD_STEREO] += unread
+
+    # A perspective drawing looks as if it had a configuration even where
+    # ReShiki stores none, such as a sugar drawn on a blank Haworth ring.
+    drawn = set()
+    for bond in bonds:
+        if bond["projection"]:
+            ends = {index[bond["a"]], index[bond["b"]]}
+            drawn |= ends
+            for ring in mol.GetRingInfo().AtomRings():
+                if ends <= set(ring):
+                    drawn |= set(ring)
+    drawn -= {index[a["id"]] for a in atoms if a["winding"] or a["id"] in wedged}
+    undefined = sum(
+        info.type == Chem.StereoType.Atom_Tetrahedral and info.centeredOn in drawn
+        for info in (Chem.FindPotentialStereo(mol) if drawn else ())
+    )
+    if undefined:
+        notes[UNDEFINED_STEREO] += undefined
+
+
+def read_configurations(atoms, bonds, notes):
+    """Keep the stereocentres ReShiki stores on the atoms, in place."""
+    wedged = {bond["a"] for bond in bonds if bond["stereo"]}
+    waiting = [a for a in atoms if a["winding"] is not None and a["id"] not in wedged]
+    if not waiting and not any(bond["projection"] for bond in bonds):
+        return
+    try:
+        from rdkit import Chem
+
+        label_configurations(Chem, atoms, bonds, wedged, notes)
+    except Exception as exc:  # noqa: BLE001 - RDKit raises several types
+        logging.warning("%s: reading stereocentres failed: %s", PLUGIN_NAME, exc)
+        for atom in waiting:
+            atom.pop("rs", None)
+        notes.pop(LABELLED_STEREO, None)
+        if waiting:
+            notes[UNREAD_STEREO] = len(waiting)
+
+
 def layout(atoms, bonds):
     """Scene positions for the atoms: MoleditPy bond length, centred on the origin."""
     if not atoms:
@@ -336,6 +493,7 @@ def convert(document):
     if not atoms:
         raise RskError("This ReShiki drawing contains no atoms to import.")
     kekulize(atoms, bonds, notes)
+    read_configurations(atoms, bonds, notes)
     return atoms, bonds, layout(atoms, bonds), notes
 
 
@@ -457,6 +615,8 @@ def load_into_editor(context, atoms, bonds, positions, replace=True):
             radical=atom["radical"],
         )
         items[atom["id"]] = scene.atom_items[atom_id]
+        if atom.get("rs"):
+            scene.set_atom_rs_label(items[atom["id"]], atom["rs"])
     for bond in bonds:
         scene.create_bond(
             items[bond["a"]],
@@ -466,6 +626,17 @@ def load_into_editor(context, atoms, bonds, positions, replace=True):
         )
     context.refresh_2d_scene()
     context.push_undo_checkpoint()
+
+
+def report(atoms, bonds, notes, verb="Imported"):
+    """Say what was imported; a lost configuration gets a dialog of its own."""
+    _context.show_status_message(summary(atoms, bonds, notes, verb), 8000)
+    if notes[UNREAD_STEREO]:
+        _warn(
+            f"The configuration of {notes[UNREAD_STEREO]} stereocentre(s) in this "
+            "drawing could not be read. Set them with wedges or R/S labels before "
+            "converting to 3D."
+        )
 
 
 def view_center(context):
@@ -495,7 +666,7 @@ def open_rsk(path):
         _warn(str(exc))
         raise
     load_into_editor(_context, atoms, bonds, positions)
-    _context.show_status_message(summary(atoms, bonds, notes), 8000)
+    report(atoms, bonds, notes)
 
 
 def paste_from_clipboard():
@@ -516,7 +687,7 @@ def paste_from_clipboard():
         _warn(str(exc))
         return
     load_into_editor(_context, atoms, bonds, positions, replace=False)
-    _context.show_status_message(summary(atoms, bonds, notes, "Pasted"), 8000)
+    report(atoms, bonds, notes, "Pasted")
 
 
 def _handle_drop(path):
