@@ -837,6 +837,31 @@ def test_unusable_stereo_fields_are_ignored(plugin, stereo):
     assert atoms[0]["winding"] is None
 
 
+@pytest.mark.parametrize(
+    "atoms, bonds, changed",
+    [
+        ([atom(1, "Fe", explicit_h=2, no_implicit=True)], [], 1),
+        ([atom(1, no_implicit=True), atom(2, x=42)], [bond(1, 2)], 1),
+        # The count RDKit gives anyway, and a label that is no element.
+        ([atom(1, "N", explicit_h=2, no_implicit=True), atom(2)], [bond(1, 2)], 0),
+        ([atom(1, "N", explicit_h=1), atom(2, "Fe")], [], 0),
+        ([atom(1, "Xyz"), atom(2, "Ti", explicit_h=1, no_implicit=True)], [], 1),
+        # A carbene: the radical electrons already say it.
+        ([atom(1, explicit_h=2, no_implicit=True, radical_electrons=2)], [], 0),
+    ],
+)
+def test_changed_hydrogen_counts_are_reported(plugin, atoms, bonds, changed):
+    pytest.importorskip("rdkit")
+    _, _, _, notes = plugin.convert(drawing(atoms, bonds))
+    assert notes == ({plugin.CHANGED_HYDROGENS: changed} if changed else {})
+
+
+def test_cyclopentadienyl_hydrogens_are_not_reported(plugin):
+    pytest.importorskip("rdkit")
+    _, _, _, notes = plugin.convert(drawing(*cyclopentadienyl()))
+    assert notes[plugin.CHANGED_HYDROGENS] == 0
+
+
 def test_labels_reach_the_editor(plugin, qt_stub, tmp_path):
     pytest.importorskip("rdkit")
     path = tmp_path / "glucose.rsk"

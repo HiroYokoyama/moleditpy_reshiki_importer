@@ -3,6 +3,14 @@
 Compiled from the git history and GitHub releases. Dates are those of the
 GitHub releases.
 
+## 0.5.3 — 2026-12-24
+
+- The status bar counts the atoms that get another number of hydrogens than
+  drawn in ReShiki, such as a metal hydride or a carbon drawn on purpose
+  without hydrogens. The editor cannot store such a count, so draw these
+  hydrogens as atoms or set the radical. Until 0.5.2 they changed without a
+  note; ordinary organic atoms were not affected.
+
 ## 0.5.2 — 2026-12-23
 
 - **Wrong results**: sugars drawn as Haworth projections, and Fischer
