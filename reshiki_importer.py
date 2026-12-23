@@ -16,7 +16,7 @@ import sys
 from collections import Counter
 
 PLUGIN_NAME = "ReShiki Importer"
-PLUGIN_VERSION = "0.5.2"
+PLUGIN_VERSION = "0.5.3"
 PLUGIN_AUTHOR = "HiroYokoyama"
 PLUGIN_DESCRIPTION = (
     "Open ReShiki drawings (.rsk) in the 2D editor, or paste them from ReShiki "
@@ -68,6 +68,7 @@ UNREAD_STEREO = "stereocentres NOT read"
 UNDEFINED_STEREO = (
     "stereocentres in a perspective drawing have no configuration in ReShiki"
 )
+CHANGED_HYDROGENS = "atoms got another number of hydrogens than drawn in ReShiki"
 
 _context = None
 
@@ -80,7 +81,7 @@ def parse_rsk(document):
     """Turn a decoded .rsk document into atoms and bonds for the editor.
 
     Returns ``(atoms, bonds, notes)``. Atoms carry ``id, symbol, x, y, charge,
-    radical, explicit_h, winding``; bonds carry ``a, b, order, stereo,
+    radical, explicit_h, no_implicit, winding``; bonds carry ``a, b, order, stereo,
     projection`` where ``order`` may still be ``AROMATIC``. ``notes`` counts what
     was skipped or changed.
     """
@@ -130,6 +131,7 @@ def parse_rsk(document):
                 "charge": int(raw.get("charge", 0) or 0),
                 "radical": int(raw.get("radical_electrons", 0) or 0),
                 "explicit_h": int(raw.get("explicit_h", 0) or 0),
+                "no_implicit": bool(raw.get("no_implicit")),
                 "winding": read_winding(raw.get("stereo")),
             }
         )
@@ -457,6 +459,46 @@ def read_configurations(atoms, bonds, notes):
             notes[UNREAD_STEREO] = len(waiting)
 
 
+def hydrogen_counts(Chem, atoms, bonds, as_drawn):
+    """Hydrogens RDKit gives each atom, with or without ReShiki's own counts."""
+    mol = Chem.RWMol()
+    index = {}
+    for atom in atoms:
+        try:
+            rd_atom = Chem.Atom(atom["symbol"])
+        except RuntimeError:  # not an element, such as a generic label
+            rd_atom = Chem.Atom(0)
+        rd_atom.SetFormalCharge(atom["charge"])
+        rd_atom.SetNumRadicalElectrons(atom["radical"])
+        if as_drawn:
+            rd_atom.SetNumExplicitHs(atom["explicit_h"])
+            rd_atom.SetNoImplicit(atom["no_implicit"])
+        index[atom["id"]] = mol.AddAtom(rd_atom)
+    types = {2: Chem.BondType.DOUBLE, 3: Chem.BondType.TRIPLE}
+    for bond in bonds:
+        order = types.get(bond["order"], Chem.BondType.SINGLE)
+        mol.AddBond(index[bond["a"]], index[bond["b"]], order)
+    mol.UpdatePropertyCache(strict=False)
+    return [atom.GetTotalNumHs() for atom in mol.GetAtoms()]
+
+
+def check_hydrogens(atoms, bonds, notes):
+    """Count the atoms whose hydrogens the editor, which has no field for them, changes."""
+    if not any(atom["explicit_h"] or atom["no_implicit"] for atom in atoms):
+        return
+    try:
+        from rdkit import Chem
+
+        drawn = hydrogen_counts(Chem, atoms, bonds, True)
+        default = hydrogen_counts(Chem, atoms, bonds, False)
+    except Exception as exc:  # noqa: BLE001 - RDKit raises several types
+        logging.warning("%s: comparing hydrogens failed: %s", PLUGIN_NAME, exc)
+        return
+    changed = sum(a != b for a, b in zip(drawn, default))
+    if changed:
+        notes[CHANGED_HYDROGENS] += changed
+
+
 def layout(atoms, bonds):
     """Scene positions for the atoms: MoleditPy bond length, centred on the origin."""
     if not atoms:
@@ -494,6 +536,7 @@ def convert(document):
         raise RskError("This ReShiki drawing contains no atoms to import.")
     kekulize(atoms, bonds, notes)
     read_configurations(atoms, bonds, notes)
+    check_hydrogens(atoms, bonds, notes)
     return atoms, bonds, layout(atoms, bonds), notes
 
 
